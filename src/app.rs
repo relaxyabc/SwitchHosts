@@ -17,7 +17,7 @@ enum Pending {
     Rename(String),
     RenameGroup(String),
     New(Scheme),
-    NewGroup(String),
+    NewGroup,
     DeleteForever(String),
     EmptyTrash,
     RestoreBackup(String, bool),
@@ -34,6 +34,8 @@ struct Ctx {
     pending: Pending,
     auto_save_pending: bool,
     toast_seq: i32,
+    selection: Vec<String>,
+    anchor: Option<String>,
 }
 
 impl Ctx {
@@ -95,6 +97,8 @@ pub fn run() -> Result<(), String> {
         pending: Pending::None,
         auto_save_pending: false,
         toast_seq: 0,
+        selection: Vec::new(),
+        anchor: None,
     };
     let state = Arc::new(Mutex::new(ctx));
 
@@ -145,10 +149,10 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
     {
         let state = state.clone();
         let weak = ui.as_weak();
-        ui.on_select_scheme(move |id| {
+        ui.on_select_scheme(move |id, ctrl, shift| {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = state.lock().unwrap();
-                do_select(&mut guard, &ui, &id);
+                do_select(&mut guard, &ui, &id, ctrl, shift);
             }
         });
     }
@@ -169,27 +173,12 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = state.lock().unwrap();
                 let cx = &mut *guard;
-                // The scheme is only actually created after the user confirms in the dialog.
-                let name = cx.store.next_new_name();
-                let mut scheme = Scheme::new(name.clone(), "");
                 let selected = cx.selected_id();
-                scheme.group_id = cx
+                let group_id = cx
                     .store
                     .find_scheme(&selected)
                     .and_then(|s| s.group_id.clone());
-                reset_dialog_fields(
-                    &ui,
-                    "rename",
-                    "新建方案",
-                    "",
-                    "保存",
-                    "取消",
-                    false,
-                    420.0,
-                    182.0,
-                );
-                ui.set_dialog_input(name.into());
-                cx.pending = Pending::New(scheme);
+                open_new_scheme_dialog(cx, &ui, group_id);
             }
         });
     }
@@ -422,13 +411,27 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
         });
     }
     {
+        let state = state.clone();
         let weak = ui.as_weak();
         ui.on_open_scheme_menu(move |id, trashed, is_system, is_group, x, y| {
             if let Some(ui) = weak.upgrade() {
-                let height: f32 = if trashed || is_system {
+                let mut guard = state.lock().unwrap();
+                let cx = &mut *guard;
+                let mut multi = 0i32;
+                if !is_group && !trashed && !is_system {
+                    if cx.selection.len() > 1 && cx.selection.iter().any(|s| s == id.as_str()) {
+                        multi = cx.selection.len() as i32;
+                    } else {
+                        cx.selection = vec![id.to_string()];
+                        cx.anchor = Some(id.to_string());
+                    }
+                }
+                let height: f32 = if multi > 0 {
+                    80.0
+                } else if trashed || is_system {
                     123.0
                 } else if is_group {
-                    89.0
+                    114.0
                 } else {
                     191.0
                 };
@@ -438,6 +441,8 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
                 let height_px = size.height as f32 / scale;
                 let max_x = (width - 196.0 - 6.0).max(4.0);
                 let max_y = (height_px - height - 6.0).max(4.0);
+                drop(guard);
+                ui.set_ctx_multi(multi);
                 ui.set_ctx_id(id);
                 ui.set_ctx_trash(trashed);
                 ui.set_ctx_system(is_system);
@@ -504,6 +509,18 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
                     "delete-forever" => request_delete_forever(cx, &ui, &id),
                     "rename-group" => open_rename_group_dialog(cx, &ui, &id),
                     "dissolve-group" => do_dissolve_group(cx, &ui, &id),
+                    "trash-multi" => do_trash_many(cx, &ui),
+                    "clear-multi" => {
+                        cx.selection.clear();
+                        cx.anchor = None;
+                        ui.set_ctx_multi(0);
+                        sync_sidebar(cx, &ui);
+                    }
+                    "new-scheme-in-group" => {
+                        if cx.store.find_group(&id).is_some() {
+                            open_new_scheme_dialog(cx, &ui, Some(id));
+                        }
+                    }
                     "move-group" => open_move_group_dialog(cx, &ui, &id),
                     _ => {}
                 }
@@ -550,7 +567,7 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
                 let name = cx.store.unique_group_name("新目录");
                 reset_dialog_fields(&ui, "rename", "新建目录", "", "保存", "取消", false, 420.0, 182.0);
                 ui.set_dialog_input(name.clone().into());
-                cx.pending = Pending::NewGroup(name);
+                cx.pending = Pending::NewGroup;
             }
         });
     }
@@ -599,6 +616,7 @@ fn scheme_row(scheme: &Scheme, trashed: bool) -> SchemeRowData {
         expanded: false,
         child: false,
         trashed,
+        multi: false,
     }
 }
 
@@ -612,6 +630,7 @@ fn group_row(group: &Group, all_enabled: bool, child_count: usize) -> SchemeRowD
         expanded: group.expanded,
         child: false,
         trashed: false,
+        multi: false,
     }
 }
 
@@ -626,6 +645,7 @@ fn sync_sidebar(cx: &Ctx, ui: &AppWindow) {
         expanded: false,
         child: false,
         trashed: false,
+        multi: false,
     });
     for scheme in cx.store.schemes.iter().filter(|s| s.group_id.is_none()) {
         rows.push(scheme_row(scheme, false));
@@ -644,6 +664,14 @@ fn sync_sidebar(cx: &Ctx, ui: &AppWindow) {
                 let mut row = scheme_row(child, false);
                 row.child = true;
                 rows.push(row);
+            }
+        }
+    }
+    if cx.selection.len() > 1 {
+        let primary = cx.selected_id();
+        for row in rows.iter_mut() {
+            if row.id != primary && cx.selection.iter().any(|s| s == row.id.as_str()) {
+                row.multi = true;
             }
         }
     }
@@ -867,7 +895,7 @@ fn auto_apply_edited_scheme(cx: &mut Ctx, ui: &AppWindow) {
 
 // ---------------- scheme actions ----------------
 
-fn do_select(cx: &mut Ctx, ui: &AppWindow, id: &str) {
+fn select_primary(cx: &mut Ctx, ui: &AppWindow, id: &str) -> bool {
     let target = if id == SYSTEM_ID
         || cx.store.find_scheme(id).is_some()
         || cx.store.find_trash(id).is_some()
@@ -878,7 +906,7 @@ fn do_select(cx: &mut Ctx, ui: &AppWindow, id: &str) {
     };
     let current = cx.selected_id();
     if target == current && target != SYSTEM_ID {
-        return;
+        return false;
     }
     if cx.auto_save_pending {
         let _ = save_store(cx);
@@ -901,6 +929,84 @@ fn do_select(cx: &mut Ctx, ui: &AppWindow, id: &str) {
     if let Some(e) = read_err {
         toast(cx, ui, &e, "error");
     }
+    true
+}
+
+fn visible_scheme_ids(cx: &Ctx) -> Vec<String> {
+    let mut ids: Vec<String> = cx
+        .store
+        .schemes
+        .iter()
+        .filter(|s| s.group_id.is_none())
+        .map(|s| s.id.clone())
+        .collect();
+    for group in &cx.store.groups {
+        if !group.expanded {
+            continue;
+        }
+        for s in cx
+            .store
+            .schemes
+            .iter()
+            .filter(|s| s.group_id.as_deref() == Some(group.id.as_str()))
+        {
+            ids.push(s.id.clone());
+        }
+    }
+    ids
+}
+
+fn do_select(cx: &mut Ctx, ui: &AppWindow, id: &str, ctrl: bool, shift: bool) {
+    if !ctrl && !shift {
+        let changed = cx.selection.len() != 1 || cx.selection.first().map(|s| s.as_str()) != Some(id);
+        cx.selection = vec![id.to_string()];
+        cx.anchor = Some(id.to_string());
+        if !select_primary(cx, ui, id) && changed {
+            sync_sidebar(cx, ui);
+        }
+        return;
+    }
+    if shift {
+        let visible = visible_scheme_ids(cx);
+        let anchor = cx.anchor.clone().unwrap_or_else(|| cx.selected_id());
+        if let (Some(a), Some(b)) = (
+            visible.iter().position(|v| v == &anchor),
+            visible.iter().position(|v| v == id),
+        ) {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            cx.selection = visible[lo..=hi].to_vec();
+        } else {
+            cx.selection = vec![id.to_string()];
+        }
+        select_primary(cx, ui, id);
+        return;
+    }
+    // ctrl: toggle membership, only meaningful for regular schemes
+    if cx.store.find_scheme(id).is_none() {
+        cx.selection.clear();
+        cx.anchor = Some(id.to_string());
+        select_primary(cx, ui, id);
+        return;
+    }
+    if cx.selection.is_empty() {
+        cx.selection.push(cx.selected_id());
+    }
+    cx.anchor = Some(id.to_string());
+    if let Some(pos) = cx.selection.iter().position(|s| s == id) {
+        if cx.selection.len() == 1 {
+            return;
+        }
+        cx.selection.remove(pos);
+        if id == cx.selected_id() {
+            let new_primary = cx.selection.last().cloned().unwrap();
+            select_primary(cx, ui, &new_primary);
+        } else {
+            sync_sidebar(cx, ui);
+        }
+        return;
+    }
+    cx.selection.push(id.to_string());
+    select_primary(cx, ui, id);
 }
 
 fn do_toggle(cx: &mut Ctx, ui: &AppWindow, id: &str) {
@@ -961,6 +1067,7 @@ fn do_trash(cx: &mut Ctx, ui: &AppWindow, id: &str) {
         return;
     };
     let old_selected = cx.store.settings.selected_id.clone();
+    cx.selection.retain(|s| s != id);
     let mut scheme = cx.store.schemes.remove(pos);
     let name = scheme.name.clone();
     let was_enabled = scheme.enabled;
@@ -991,6 +1098,51 @@ fn do_trash(cx: &mut Ctx, ui: &AppWindow, id: &str) {
             cx.needs_apply = compute_needs_apply(cx);
             sync_all(cx, ui);
             toast(cx, ui, &format!("无法移到回收站：{e}"), "error");
+        }
+    }
+}
+
+fn do_trash_many(cx: &mut Ctx, ui: &AppWindow) {
+    let ids: Vec<String> = cx.selection.clone();
+    let mut removed: Vec<(usize, Scheme)> = Vec::new();
+    for id in &ids {
+        if let Some(pos) = cx.store.schemes.iter().position(|s| s.id == *id) {
+            let mut scheme = cx.store.schemes.remove(pos);
+            scheme.enabled = false;
+            scheme.updated_at = model::now_secs();
+            cx.store.trash.push(scheme.clone());
+            removed.push((pos, scheme));
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    let n = removed.len();
+    if cx
+        .store
+        .settings
+        .selected_id
+        .as_deref()
+        .map_or(false, |sel| ids.iter().any(|i| i == sel))
+    {
+        cx.store.settings.selected_id = Some(SYSTEM_ID.to_string());
+    }
+    cx.selection.clear();
+    cx.anchor = None;
+    match apply_enabled(cx) {
+        Ok(()) => {
+            let _ = save_store(cx);
+            sync_all(cx, ui);
+            toast(cx, ui, &format!("已将 {n} 个方案移到回收站"), "success");
+        }
+        Err(e) => {
+            for (pos, scheme) in removed.into_iter().rev() {
+                cx.store.trash.pop();
+                cx.store.schemes.insert(pos, scheme);
+            }
+            cx.needs_apply = compute_needs_apply(cx);
+            sync_all(cx, ui);
+            toast(cx, ui, &format!("无法批量移到回收站：{e}"), "error");
         }
     }
 }
@@ -1270,6 +1422,32 @@ fn open_rename_group_dialog(cx: &mut Ctx, ui: &AppWindow, id: &str) {
     );
     ui.set_dialog_input(group.name.clone().into());
     cx.pending = Pending::RenameGroup(id.to_string());
+}
+
+fn open_new_scheme_dialog(cx: &mut Ctx, ui: &AppWindow, group_id: Option<String>) {
+    // The scheme is only actually created after the user confirms in the dialog.
+    let name = cx.store.next_new_name();
+    let mut scheme = Scheme::new(name.clone(), "");
+    if let Some(gid) = group_id.as_deref() {
+        if let Some(group) = cx.store.groups.iter_mut().find(|g| g.id == gid) {
+            group.expanded = true;
+            sync_sidebar(cx, ui);
+        }
+    }
+    scheme.group_id = group_id;
+    reset_dialog_fields(
+        ui,
+        "rename",
+        "新建方案",
+        "",
+        "保存",
+        "取消",
+        false,
+        420.0,
+        182.0,
+    );
+    ui.set_dialog_input(name.into());
+    cx.pending = Pending::New(scheme);
 }
 
 fn do_dissolve_group(cx: &mut Ctx, ui: &AppWindow, id: &str) {
@@ -1996,8 +2174,8 @@ fn handle_dialog_confirm(cx: &mut Ctx, _state: &Arc<Mutex<Ctx>>, ui: &AppWindow)
             close_dialog(cx, ui);
             execute_empty_trash(cx, ui);
         }
-        Pending::NewGroup(name) => {
-            let name = name.trim();
+        Pending::NewGroup => {
+            let name = ui.get_dialog_input().trim().to_string();
             if name.is_empty() {
                 ui.set_dialog_message("目录名称不能为空".into());
                 return;
@@ -2006,7 +2184,7 @@ fn handle_dialog_confirm(cx: &mut Ctx, _state: &Arc<Mutex<Ctx>>, ui: &AppWindow)
                 ui.set_dialog_message("目录名称包含无效字符".into());
                 return;
             }
-            let final_name = cx.store.unique_group_name(name);
+            let final_name = cx.store.unique_group_name(&name);
             close_dialog(cx, ui);
             let group = Group {
                 id: cx.store.new_group_id(),
@@ -2088,6 +2266,8 @@ mod tests {
             pending: Pending::None,
             auto_save_pending: false,
             toast_seq: 0,
+            selection: Vec::new(),
+            anchor: None,
         };
         cx.needs_apply = compute_needs_apply(&cx);
         assert!(cx.needs_apply);

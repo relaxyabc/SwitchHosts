@@ -9,6 +9,7 @@ export struct SchemeRowData {
     expanded: bool,
     child: bool,
     trashed: bool,
+    multi: bool,
 }
 
 export struct BackupRowData {
@@ -189,7 +190,7 @@ component MenuSeparator inherits Rectangle {
 component SchemeRow inherits Rectangle {
     in property <SchemeRowData> data;
     in property <bool> selected: false;
-    callback select();
+    callback select(bool, bool);
     callback toggle();
     callback restore();
     callback delete-forever();
@@ -257,8 +258,10 @@ component SchemeRow inherits Rectangle {
 
     row-ta := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.select(); }
         pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                root.select(event.modifiers.control, event.modifiers.shift);
+            }
             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
                 root.context-menu(row-ta.absolute-position.x + row-ta.mouse-x, row-ta.absolute-position.y + row-ta.mouse-y);
             }
@@ -638,6 +641,7 @@ export component AppWindow inherits Window {
     // ---- menus ----
     in-out property <bool> app-menu-open: false;
     in-out property <bool> ctx-open: false;
+    in-out property <int> ctx-multi: 0;
     in-out property <string> ctx-id;
     in-out property <bool> ctx-trash: false;
     in-out property <bool> ctx-system: false;
@@ -677,7 +681,7 @@ export component AppWindow inherits Window {
     in-out property <string> opt-max-backups-text: "10";
 
     // ---- callbacks ----
-    callback select-scheme(string);
+    callback select-scheme(string, bool, bool);
     callback toggle-scheme(string);
     callback new-scheme();
     callback new-group();
@@ -936,12 +940,12 @@ export component AppWindow inherits Window {
                                     for item in root.schemes : SchemeRow {
                                         width: 279px;
                                         data: item;
-                                        selected: !item.is-group && item.id == root.selected-id;
-                                        select => {
+                                        selected: !item.is-group && (item.id == root.selected-id || item.multi);
+                                        select(ctrl, shift) => {
                                             if (item.is-group) {
                                                 root.toggle-group-expand(item.id);
                                             } else {
-                                                root.select-scheme(item.id);
+                                                root.select-scheme(item.id, ctrl, shift);
                                             }
                                         }
                                         toggle => {
@@ -968,6 +972,11 @@ export component AppWindow inherits Window {
                                     height: max(0px, schemes-scroll.visible-height - (root.schemes.length * 40px + 8px));
 
                                     empty-ta := TouchArea {
+                                        clicked => {
+                                            if (root.ctx-multi > 0) {
+                                                root.context-command("clear-multi", "");
+                                            }
+                                        }
                                         pointer-event(event) => {
                                             if (event.button == PointerEventButton.right && event.kind == PointerEventKind.up) {
                                                 root.app-menu-open = false;
@@ -1098,7 +1107,7 @@ export component AppWindow inherits Window {
                                             width: 279px;
                                             data: item;
                                             selected: item.id == root.selected-id;
-                                            select => { root.select-scheme(item.id); }
+                                            select(ctrl, shift) => { root.select-scheme(item.id, ctrl, shift); }
                                             restore => { root.restore-scheme(item.id); }
                                             delete-forever => { root.delete-forever(item.id); }
                                             context-menu(x, y) => {
@@ -1262,7 +1271,7 @@ export component AppWindow inherits Window {
             x: root.ctx-x;
             y: root.ctx-y;
             width: 196px;
-            height: root.ctx-trash || root.ctx-system ? 123px : root.ctx-group ? 89px : 191px;
+            height: root.ctx-multi > 0 ? 80px : root.ctx-trash || root.ctx-system ? 123px : root.ctx-group ? 114px : 191px;
             background: #ffffff;
             border-radius: 8px;
             border-width: 1px;
@@ -1342,7 +1351,34 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if !root.ctx-system && !root.ctx-trash && !root.ctx-group : VerticalLayout {
+            if root.ctx-multi > 0 : VerticalLayout {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                padding: 6px;
+                spacing: 0;
+
+                MenuEntry {
+                    text: "移到回收站（" + root.ctx-multi + " 项）";
+                    icon: @image-url("../assets/icons/trash.svg");
+                    danger: true;
+                    clicked => {
+                        root.ctx-open = false;
+                        root.context-command("trash-multi", root.ctx-id);
+                    }
+                }
+                MenuEntry {
+                    text: "取消多选";
+                    icon: @image-url("../assets/icons/x.svg");
+                    clicked => {
+                        root.ctx-open = false;
+                        root.context-command("clear-multi", "");
+                    }
+                }
+            }
+
+            if !root.ctx-system && !root.ctx-trash && !root.ctx-group && root.ctx-multi == 0 : VerticalLayout {
                 x: 0;
                 y: 0;
                 width: parent.width;
@@ -1402,6 +1438,14 @@ export component AppWindow inherits Window {
                 padding: 6px;
                 spacing: 0;
 
+                MenuEntry {
+                    text: "新建方案";
+                    icon: @image-url("../assets/icons/plus.svg");
+                    clicked => {
+                        root.ctx-open = false;
+                        root.context-command("new-scheme-in-group", root.ctx-id);
+                    }
+                }
                 MenuEntry {
                     text: "重命名目录";
                     icon: @image-url("../assets/icons/edit.svg");
