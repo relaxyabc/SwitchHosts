@@ -1,5 +1,5 @@
-use crate::model::{self, Scheme, Store, SYSTEM_ID};
-use crate::{hosts, net, AppWindow, SchemeRowData};
+use crate::model::{self, Group, Scheme, Store, SYSTEM_ID};
+use crate::{hosts, AppWindow, BackupRowData, DiffRowData, GroupPickRowData, SchemeRowData};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, VecModel};
 use std::fs;
 use std::path::PathBuf;
@@ -12,11 +12,16 @@ const MAX_IMPORT_BYTES: u64 = 5 * 1024 * 1024;
 #[derive(Clone)]
 enum Pending {
     None,
+    Options,
+    Backups,
     Rename(String),
+    RenameGroup(String),
+    New(Scheme),
+    NewGroup(String),
     DeleteForever(String),
     EmptyTrash,
-    ImportUrl,
-    Options,
+    RestoreBackup(String, bool),
+    DiffBackup(String),
 }
 
 struct Ctx {
@@ -96,13 +101,11 @@ pub fn run() -> Result<(), String> {
     wire_callbacks(&ui, &state);
 
     {
-        let close_state = state.clone();
         ui.window().on_close_requested(move || {
-            if let Ok(mut guard) = close_state.lock() {
-                flush_store(&mut guard);
-            }
-            let _ = slint::quit_event_loop();
-            CloseRequestResponse::HideWindow
+            // Close hides to the system tray; the process keeps running.
+            // Real exit: tray icon right-click menu (退出) or the app menu.
+            let _ = crate::platform::hide_main_window();
+            CloseRequestResponse::KeepWindowShown
         });
     }
 
@@ -113,14 +116,25 @@ pub fn run() -> Result<(), String> {
         ui.set_platform_text(platform_text.into());
         ui.set_data_dir_text(cx.data_dir.to_string_lossy().to_string().into());
         ui.set_hosts_path_text(cx.hosts_path.to_string_lossy().to_string().into());
+        ui.set_backups_dir_text(
+            cx.data_dir
+                .join("backups")
+                .to_string_lossy()
+                .to_string()
+                .into(),
+        );
         sync_all(cx, &ui);
         if let Some(err) = system_err {
             toast(cx, &ui, &err, "error");
         }
     }
 
-    ui.run().map_err(|e| format!("界面运行失败：{e}"))?;
+    crate::platform::init_tray();
+    crate::platform::center_main_window_with_retry();
+    ui.show().map_err(|e| format!("界面运行失败：{e}"))?;
+    slint::run_event_loop().map_err(|e| format!("界面运行失败：{e}"))?;
 
+    crate::platform::remove_tray_icon();
     if let Ok(mut guard) = state.lock() {
         flush_store(&mut guard);
     }
@@ -155,15 +169,27 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = state.lock().unwrap();
                 let cx = &mut *guard;
+                // The scheme is only actually created after the user confirms in the dialog.
                 let name = cx.store.next_new_name();
-                let scheme = Scheme::new(name, "");
-                let id = scheme.id.clone();
-                cx.store.schemes.push(scheme);
-                cx.store.settings.selected_id = Some(id.clone());
-                cx.needs_apply = compute_needs_apply(cx);
-                let _ = save_store(cx);
-                sync_all(cx, &ui);
-                open_rename_dialog(cx, &ui, &id);
+                let mut scheme = Scheme::new(name.clone(), "");
+                let selected = cx.selected_id();
+                scheme.group_id = cx
+                    .store
+                    .find_scheme(&selected)
+                    .and_then(|s| s.group_id.clone());
+                reset_dialog_fields(
+                    &ui,
+                    "rename",
+                    "新建方案",
+                    "",
+                    "保存",
+                    "取消",
+                    false,
+                    420.0,
+                    182.0,
+                );
+                ui.set_dialog_input(name.into());
+                cx.pending = Pending::New(scheme);
             }
         });
     }
@@ -214,15 +240,8 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = state.lock().unwrap();
                 let cx = &mut *guard;
-                let id_str = id.to_string();
-                if id_str == SYSTEM_ID {
+                if id == SYSTEM_ID {
                     do_reload_system(cx, &ui);
-                } else if let Some(scheme) = cx.store.find_scheme(&id_str) {
-                    if let Some(url) = scheme.source_url.clone() {
-                        let name = scheme.name.clone();
-                        toast(cx, &ui, &format!("正在更新「{name}」…"), "info");
-                        spawn_remote_refresh(state.clone(), &ui, id_str, url, name);
-                    }
                 }
             }
         });
@@ -341,15 +360,8 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = state.lock().unwrap();
                 let cx = &mut *guard;
-                let selected = cx.selected_id();
-                if selected == SYSTEM_ID {
+                if cx.selected_id() == SYSTEM_ID {
                     do_reload_system(cx, &ui);
-                } else if let Some(scheme) = cx.store.find_scheme(&selected) {
-                    if let Some(url) = scheme.source_url.clone() {
-                        let name = scheme.name.clone();
-                        toast(cx, &ui, &format!("正在更新「{name}」…"), "info");
-                        spawn_remote_refresh(state.clone(), &ui, selected, url, name);
-                    }
                 }
             }
         });
@@ -377,12 +389,8 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
                 let cx = &mut *guard;
                 match cmd.as_str() {
                     "about" => open_about_dialog(cx, &ui),
-                    "export" => {
-                        let id = cx.selected_id();
-                        do_export(cx, &ui, &id);
-                    }
+                    "export" => do_export_all(cx, &ui),
                     "import" => do_import(cx, &ui),
-                    "import-url" => open_url_dialog(cx, &ui),
                     "options" => open_options_dialog(cx, &ui),
                     "exit" => {
                         flush_store(cx);
@@ -409,20 +417,20 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
         ui.on_dialog_cancel(move || {
             if let Some(ui) = weak.upgrade() {
                 let mut guard = state.lock().unwrap();
-                close_dialog(&mut guard, &ui);
+                close_current_dialog(&mut guard, &ui);
             }
         });
     }
     {
         let weak = ui.as_weak();
-        ui.on_open_scheme_menu(move |id, trashed, is_system, has_url, x, y| {
+        ui.on_open_scheme_menu(move |id, trashed, is_system, is_group, x, y| {
             if let Some(ui) = weak.upgrade() {
                 let height: f32 = if trashed || is_system {
                     123.0
-                } else if has_url {
-                    191.0
+                } else if is_group {
+                    89.0
                 } else {
-                    157.0
+                    191.0
                 };
                 let size = ui.window().size();
                 let scale = ui.window().scale_factor();
@@ -433,10 +441,47 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
                 ui.set_ctx_id(id);
                 ui.set_ctx_trash(trashed);
                 ui.set_ctx_system(is_system);
-                ui.set_ctx_has_url(has_url);
+                ui.set_ctx_group(is_group);
                 ui.set_ctx_x(x.clamp(4.0, max_x));
                 ui.set_ctx_y(y.clamp(4.0, max_y));
                 ui.set_ctx_open(true);
+                ui.set_sidebar_menu_open(false);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_open_sidebar_menu(move |x, y| {
+            if let Some(ui) = weak.upgrade() {
+                let size = ui.window().size();
+                let scale = ui.window().scale_factor();
+                let width = size.width as f32 / scale;
+                let height_px = size.height as f32 / scale;
+                let max_x = (width - 176.0 - 6.0).max(4.0);
+                let max_y = (height_px - 80.0 - 6.0).max(4.0);
+                ui.set_sidebar_menu_x(x.clamp(4.0, max_x));
+                ui.set_sidebar_menu_y(y.clamp(4.0, max_y));
+                ui.set_sidebar_menu_open(true);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_open_backups(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = state.lock().unwrap();
+                open_backups_dialog(&mut guard, &ui);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_restore_backup(move |name| {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = state.lock().unwrap();
+                request_restore_backup(&mut guard, &ui, &name, false);
             }
         });
     }
@@ -457,17 +502,75 @@ fn wire_callbacks(ui: &AppWindow, state: &Arc<Mutex<Ctx>>) {
                     "trash" => do_trash(cx, &ui, &id),
                     "restore" => do_restore(cx, &ui, &id),
                     "delete-forever" => request_delete_forever(cx, &ui, &id),
-                    "refresh-url" => {
-                        if let Some(scheme) = cx.store.find_scheme(&id) {
-                            if let Some(url) = scheme.source_url.clone() {
-                                let name = scheme.name.clone();
-                                toast(cx, &ui, &format!("正在更新「{name}」…"), "info");
-                                spawn_remote_refresh(state.clone(), &ui, id, url, name);
-                            }
-                        }
-                    }
+                    "rename-group" => open_rename_group_dialog(cx, &ui, &id),
+                    "dissolve-group" => do_dissolve_group(cx, &ui, &id),
+                    "move-group" => open_move_group_dialog(cx, &ui, &id),
                     _ => {}
                 }
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_toggle_group(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = state.lock().unwrap();
+                do_toggle_group(&mut guard, &ui, &id);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_toggle_group_expand(move |id| {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = state.lock().unwrap();
+                let cx = &mut *guard;
+                if let Some(group) = cx
+                    .store
+                    .groups
+                    .iter_mut()
+                    .find(|g| g.id == id.as_str())
+                {
+                    group.expanded = !group.expanded;
+                    let _ = save_store(cx);
+                    sync_sidebar(cx, &ui);
+                }
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_new_group(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = state.lock().unwrap();
+                let cx = &mut *guard;
+                let name = cx.store.unique_group_name("新目录");
+                reset_dialog_fields(&ui, "rename", "新建目录", "", "保存", "取消", false, 420.0, 182.0);
+                ui.set_dialog_input(name.clone().into());
+                cx.pending = Pending::NewGroup(name);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_show_backup_diff(move |name| {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = state.lock().unwrap();
+                show_backup_diff(&mut guard, &ui, &name);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_move_scheme_to_group(move |scheme_id, group_id| {
+            if let Some(ui) = weak.upgrade() {
+                let mut guard = state.lock().unwrap();
+                execute_move_to_group(&mut guard, &ui, &scheme_id, &group_id);
             }
         });
     }
@@ -492,23 +595,59 @@ fn scheme_row(scheme: &Scheme, trashed: bool) -> SchemeRowData {
         name: scheme.name.clone().into(),
         enabled: scheme.enabled && !trashed,
         is_system: false,
+        is_group: false,
+        expanded: false,
+        child: false,
         trashed,
-        has_url: scheme.source_url.is_some() && !trashed,
+    }
+}
+
+fn group_row(group: &Group, all_enabled: bool, child_count: usize) -> SchemeRowData {
+    SchemeRowData {
+        id: group.id.clone().into(),
+        name: format!("{} ({})", group.name, child_count).into(),
+        enabled: all_enabled,
+        is_system: false,
+        is_group: true,
+        expanded: group.expanded,
+        child: false,
+        trashed: false,
     }
 }
 
 fn sync_sidebar(cx: &Ctx, ui: &AppWindow) {
-    let mut schemes: Vec<SchemeRowData> = Vec::with_capacity(cx.store.schemes.len() + 1);
-    schemes.push(SchemeRowData {
+    let mut rows: Vec<SchemeRowData> = Vec::with_capacity(cx.store.schemes.len() + cx.store.groups.len() + 1);
+    rows.push(SchemeRowData {
         id: SYSTEM_ID.into(),
         name: "系统 Hosts".into(),
         enabled: false,
         is_system: true,
+        is_group: false,
+        expanded: false,
+        child: false,
         trashed: false,
-        has_url: false,
     });
-    schemes.extend(cx.store.schemes.iter().map(|s| scheme_row(s, false)));
-    ui.set_schemes(ModelRc::new(VecModel::from(schemes)));
+    for scheme in cx.store.schemes.iter().filter(|s| s.group_id.is_none()) {
+        rows.push(scheme_row(scheme, false));
+    }
+    for group in &cx.store.groups {
+        let children: Vec<&Scheme> = cx
+            .store
+            .schemes
+            .iter()
+            .filter(|s| s.group_id.as_deref() == Some(group.id.as_str()))
+            .collect();
+        let all_enabled = !children.is_empty() && children.iter().all(|s| s.enabled);
+        rows.push(group_row(group, all_enabled, children.len()));
+        if group.expanded {
+            for child in children {
+                let mut row = scheme_row(child, false);
+                row.child = true;
+                rows.push(row);
+            }
+        }
+    }
+    ui.set_schemes(ModelRc::new(VecModel::from(rows)));
     let trash: Vec<SchemeRowData> = cx
         .store
         .trash
@@ -530,7 +669,6 @@ fn sync_header(cx: &Ctx, ui: &AppWindow) {
         ui.set_current_readonly(false);
         ui.set_current_is_system(false);
         ui.set_current_is_trash(false);
-        ui.set_current_has_url(scheme.source_url.is_some());
         ui.set_placeholder_text(
             if scheme.content.is_empty() {
                 PLACEHOLDER
@@ -546,7 +684,6 @@ fn sync_header(cx: &Ctx, ui: &AppWindow) {
         ui.set_current_readonly(true);
         ui.set_current_is_system(false);
         ui.set_current_is_trash(true);
-        ui.set_current_has_url(false);
         ui.set_placeholder_text(
             if scheme.content.is_empty() {
                 "此方案内容为空"
@@ -562,7 +699,6 @@ fn sync_header(cx: &Ctx, ui: &AppWindow) {
         ui.set_current_readonly(true);
         ui.set_current_is_system(true);
         ui.set_current_is_trash(false);
-        ui.set_current_has_url(false);
         ui.set_placeholder_text(
             if cx.system_content.is_empty() {
                 "系统 Hosts 文件为空或无法读取"
@@ -572,8 +708,6 @@ fn sync_header(cx: &Ctx, ui: &AppWindow) {
             .into(),
         );
     }
-    let window_title = format!("{} - SwitchHosts", ui.get_current_title());
-    ui.set_window_title(window_title.into());
 }
 
 fn current_text(cx: &Ctx) -> String {
@@ -927,6 +1061,493 @@ fn sanitize_file_name(name: &str) -> String {
     }
 }
 
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+fn format_backup_time(millis: u64, offset_minutes: i64, size: u64) -> String {
+    let secs = (millis / 1000) as i64 + offset_minutes * 60;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let (h, mi) = (rem / 3600, (rem % 3600) / 60);
+    format!(
+        "{y:04}-{m:02}-{d:02} {h:02}:{mi:02} · {}",
+        human_size(size as usize)
+    )
+}
+
+fn parse_backup_millis(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("hosts-")?.strip_suffix(".bak")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 11 {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}
+
+fn open_backups_dialog(cx: &mut Ctx, ui: &AppWindow) {
+    let offset = crate::platform::utc_offset_minutes() as i64;
+    let rows: Vec<BackupRowData> = hosts::list_backups(&cx.data_dir)
+        .iter()
+        .rev()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_string();
+            let size = fs::metadata(path).ok()?.len();
+            let info = match parse_backup_millis(&name) {
+                Some(millis) => format_backup_time(millis, offset, size),
+                None => human_size(size as usize),
+            };
+            Some(BackupRowData {
+                name: name.into(),
+                info: info.into(),
+            })
+        })
+        .collect();
+    let list_h = (rows.len().min(5) as f32 * 36.0 + 8.0).max(56.0);
+    let dialog_h = if rows.is_empty() { 190.0 } else { 142.0 + list_h };
+    ui.set_backup_items(ModelRc::new(VecModel::from(rows)));
+    reset_dialog_fields(ui, "backups", "备份与还原", "", "关闭", "", false, 540.0, dialog_h);
+    cx.pending = Pending::Backups;
+}
+
+fn request_restore_backup(cx: &mut Ctx, ui: &AppWindow, name: &str, from_diff: bool) {
+    if !name.starts_with("hosts-") || !name.ends_with(".bak") {
+        return;
+    }
+    let message = format!(
+        "确定将系统 Hosts 还原到备份「{name}」吗？\n当前系统 Hosts 会先自动备份一次。"
+    );
+    reset_dialog_fields(
+        ui,
+        "confirm",
+        "还原备份",
+        &message,
+        "还原",
+        "取消",
+        false,
+        470.0,
+        190.0,
+    );
+    cx.pending = Pending::RestoreBackup(name.to_string(), from_diff);
+}
+
+fn execute_restore_backup(cx: &mut Ctx, ui: &AppWindow, name: &str) {
+    let Some(path) = hosts::list_backups(&cx.data_dir)
+        .into_iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
+    else {
+        toast(cx, ui, "未找到该备份文件", "error");
+        return;
+    };
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            toast(cx, ui, &format!("读取备份失败：{e}"), "error");
+            return;
+        }
+    };
+    let content = hosts::normalize_newlines(&hosts::decode_hosts_bytes(&bytes));
+    let current = match hosts::read_hosts(&cx.hosts_path) {
+        Ok(c) => c,
+        Err(e) => {
+            toast(cx, ui, &format!("读取系统 Hosts 失败：{e}"), "error");
+            return;
+        }
+    };
+    if cx.store.settings.auto_backup {
+        let _ = hosts::create_backup(&cx.data_dir, &current, cx.store.settings.max_backups);
+    }
+    match hosts::write_hosts(&cx.hosts_path, &cx.data_dir, &content) {
+        Ok(()) => {
+            cx.system_content = content;
+            cx.needs_apply = compute_needs_apply(cx);
+            let _ = save_store(cx);
+            sync_all(cx, ui);
+            toast(cx, ui, &format!("已还原备份「{name}」"), "success");
+        }
+        Err(e) => {
+            cx.needs_apply = compute_needs_apply(cx);
+            sync_status(cx, ui);
+            toast(cx, ui, &format!("还原失败：{e}"), "error");
+        }
+    }
+}
+
+// ---------------- groups ----------------
+
+fn do_toggle_group(cx: &mut Ctx, ui: &AppWindow, id: &str) {
+    let Some(group) = cx.store.find_group(id).cloned() else {
+        return;
+    };
+    let children: Vec<String> = cx
+        .store
+        .schemes
+        .iter()
+        .filter(|s| s.group_id.as_deref() == Some(id))
+        .map(|s| s.id.clone())
+        .collect();
+    if children.is_empty() {
+        toast(cx, ui, "目录下没有方案", "info");
+        return;
+    }
+    let all_enabled = children
+        .iter()
+        .all(|cid| cx.store.find_scheme(cid).is_some_and(|s| s.enabled));
+    let target = !all_enabled;
+    let old_states: Vec<(String, bool)> = children
+        .iter()
+        .filter_map(|cid| {
+            cx.store
+                .find_scheme(cid)
+                .map(|s| (s.id.clone(), s.enabled))
+        })
+        .collect();
+    for cid in &children {
+        if let Some(scheme) = cx.store.find_scheme_mut(cid) {
+            scheme.enabled = target;
+        }
+    }
+    cx.needs_apply = compute_needs_apply(cx);
+    match apply_enabled(cx) {
+        Ok(()) => {
+            let _ = save_store(cx);
+            sync_sidebar(cx, ui);
+            sync_header(cx, ui);
+            if cx.selected_id() == SYSTEM_ID {
+                sync_editor(cx, ui);
+            } else {
+                sync_status(cx, ui);
+            }
+            toast(
+                cx,
+                ui,
+                &format!(
+                    "已{}目录「{}」下的全部方案",
+                    if target { "启用" } else { "停用" },
+                    group.name
+                ),
+                "success",
+            );
+        }
+        Err(e) => {
+            for (cid, enabled) in &old_states {
+                if let Some(scheme) = cx.store.find_scheme_mut(cid) {
+                    scheme.enabled = *enabled;
+                }
+            }
+            cx.needs_apply = compute_needs_apply(cx);
+            sync_sidebar(cx, ui);
+            sync_status(cx, ui);
+            toast(cx, ui, &format!("切换目录失败：{e}"), "error");
+        }
+    }
+}
+
+fn open_rename_group_dialog(cx: &mut Ctx, ui: &AppWindow, id: &str) {
+    let Some(group) = cx.store.find_group(id) else {
+        return;
+    };
+    reset_dialog_fields(
+        ui,
+        "rename",
+        "重命名目录",
+        "",
+        "保存",
+        "取消",
+        false,
+        420.0,
+        182.0,
+    );
+    ui.set_dialog_input(group.name.clone().into());
+    cx.pending = Pending::RenameGroup(id.to_string());
+}
+
+fn do_dissolve_group(cx: &mut Ctx, ui: &AppWindow, id: &str) {
+    if cx.store.find_group(id).is_none() {
+        return;
+    }
+    let name = cx
+        .store
+        .find_group(id)
+        .map(|g| g.name.clone())
+        .unwrap_or_default();
+    for scheme in cx.store.schemes.iter_mut() {
+        if scheme.group_id.as_deref() == Some(id) {
+            scheme.group_id = None;
+        }
+    }
+    cx.store.groups.retain(|g| g.id != id);
+    let _ = save_store(cx);
+    sync_all(cx, ui);
+    toast(cx, ui, &format!("已解散目录「{name}」，方案移至顶层"), "success");
+}
+
+fn open_move_group_dialog(cx: &mut Ctx, ui: &AppWindow, scheme_id: &str) {
+    if cx.store.find_scheme(scheme_id).is_none() {
+        return;
+    }
+    let rows: Vec<GroupPickRowData> = cx
+        .store
+        .groups
+        .iter()
+        .map(|g| GroupPickRowData {
+            id: g.id.clone().into(),
+            name: g.name.clone().into(),
+        })
+        .collect();
+    ui.set_move_group_items(ModelRc::new(VecModel::from(rows)));
+    ui.set_ctx_move_scheme_id(scheme_id.into());
+    reset_dialog_fields(
+        ui,
+        "move-group",
+        "移动到目录",
+        "",
+        "关闭",
+        "",
+        false,
+        400.0,
+        280.0,
+    );
+    cx.pending = Pending::None;
+}
+
+fn execute_move_to_group(cx: &mut Ctx, ui: &AppWindow, scheme_id: &str, group_id: &str) {
+    let Some(scheme) = cx.store.find_scheme(scheme_id).cloned() else {
+        return;
+    };
+    let target = if group_id.is_empty() {
+        None
+    } else if cx.store.find_group(group_id).is_some() {
+        Some(group_id.to_string())
+    } else {
+        return;
+    };
+    let label = target
+        .as_ref()
+        .and_then(|gid| cx.store.find_group(gid))
+        .map(|g| g.name.clone())
+        .unwrap_or_else(|| "（无目录）".to_string());
+    close_dialog(cx, ui);
+    if let Some(scheme) = cx.store.find_scheme_mut(scheme_id) {
+        scheme.group_id = target;
+        scheme.updated_at = model::now_secs();
+    }
+    let _ = save_store(cx);
+    sync_all(cx, ui);
+    toast(
+        cx,
+        ui,
+        &format!("已将「{}」移动到 {}", scheme.name, label),
+        "success",
+    );
+}
+
+// ---------------- backup diff ----------------
+
+fn compute_host_diff(current: &str, backup: &str) -> Vec<DiffRowData> {
+    let split = |text: &str| -> Vec<String> {
+        let mut lines: Vec<String> = text
+            .split('\n')
+            .map(|line| line.trim_end().to_string())
+            .collect();
+        while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        lines
+    };
+    const MAX_LINES: usize = 1200;
+    let a: Vec<String> = {
+        let mut v = split(current);
+        v.truncate(MAX_LINES);
+        v
+    };
+    let b: Vec<String> = {
+        let mut v = split(backup);
+        v.truncate(MAX_LINES);
+        v
+    };
+    let n = a.len();
+    let m = b.len();
+
+    // LCS table for line alignment
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    // walk to paired (left, right) line indexes
+    let mut pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            pairs.push((Some(i), Some(j)));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            pairs.push((Some(i), None));
+            i += 1;
+        } else {
+            pairs.push((None, Some(j)));
+            j += 1;
+        }
+    }
+    while i < n {
+        pairs.push((Some(i), None));
+        i += 1;
+    }
+    while j < m {
+        pairs.push((None, Some(j)));
+        j += 1;
+    }
+
+    // pair up adjacent left-only / right-only runs as "changed" rows
+    let mut rows: Vec<DiffRowData> = Vec::new();
+    let mut k = 0usize;
+    while k < pairs.len() {
+        match pairs[k] {
+            (Some(l), Some(r)) => {
+                rows.push(DiffRowData {
+                    kind: "same".into(),
+                    left: a[l].clone().into(),
+                    right: b[r].clone().into(),
+                });
+                k += 1;
+            }
+            (None, Some(r)) => {
+                rows.push(DiffRowData {
+                    kind: "right".into(),
+                    left: "".into(),
+                    right: b[r].clone().into(),
+                });
+                k += 1;
+            }
+            (Some(l), None) => {
+                let mut run_left = vec![l];
+                let mut k2 = k + 1;
+                while k2 < pairs.len()
+                    && pairs[k2].0.is_some()
+                    && pairs[k2].1.is_none()
+                {
+                    run_left.push(pairs[k2].0.unwrap());
+                    k2 += 1;
+                }
+                let mut run_right: Vec<usize> = Vec::new();
+                while k2 < pairs.len()
+                    && pairs[k2].0.is_none()
+                    && pairs[k2].1.is_some()
+                {
+                    run_right.push(pairs[k2].1.unwrap());
+                    k2 += 1;
+                }
+                let len = run_left.len().max(run_right.len());
+                for t in 0..len {
+                    let left = run_left.get(t).map(|idx| a[*idx].clone());
+                    let right = run_right.get(t).map(|idx| b[*idx].clone());
+                    let kind = match (&left, &right) {
+                        (Some(_), Some(_)) => "changed",
+                        (Some(_), None) => "left",
+                        (None, Some(_)) => "right",
+                        _ => "same",
+                    };
+                    rows.push(DiffRowData {
+                        kind: kind.into(),
+                        left: left.unwrap_or_default().into(),
+                        right: right.unwrap_or_default().into(),
+                    });
+                }
+                k = k2;
+            }
+            (None, None) => {
+                k += 1;
+            }
+        }
+    }
+    rows
+}
+
+fn show_backup_diff(cx: &mut Ctx, ui: &AppWindow, name: &str) {
+    let Some(path) = hosts::list_backups(&cx.data_dir)
+        .into_iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
+    else {
+        toast(cx, ui, "未找到该备份文件", "error");
+        return;
+    };
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            toast(cx, ui, &format!("读取备份失败：{e}"), "error");
+            return;
+        }
+    };
+    let backup_content = hosts::normalize_newlines(&hosts::decode_hosts_bytes(&bytes));
+    let current = hosts::read_hosts(&cx.hosts_path).unwrap_or_else(|_| cx.system_content.clone());
+    let rows = compute_host_diff(&current, &backup_content);
+    ui.set_diff_items(ModelRc::new(VecModel::from(rows)));
+    reset_dialog_fields(
+        ui,
+        "backup-diff",
+        &format!("备份对比 · {name}"),
+        "",
+        "还原",
+        "关闭",
+        false,
+        640.0,
+        500.0,
+    );
+    cx.pending = Pending::DiffBackup(name.to_string());
+}
+
+
+fn do_export_all(cx: &mut Ctx, ui: &AppWindow) {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("SwitchHosts 备份", &["json"])
+        .add_filter("所有文件", &["*"])
+        .set_file_name("switchhosts-backup.json")
+        .set_title("导出全部方案")
+        .save_file()
+    else {
+        return;
+    };
+    let json = crate::dataio::export_native_json(&cx.store);
+    match fs::write(&path, json.as_bytes()) {
+        Ok(()) => {
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            toast(
+                cx,
+                ui,
+                &format!(
+                    "已导出 {} 个方案、{} 个目录（含回收站）到 {}",
+                    cx.store.schemes.len(),
+                    cx.store.groups.len(),
+                    label
+                ),
+                "success",
+            );
+        }
+        Err(e) => toast(cx, ui, &format!("导出失败：{e}"), "error"),
+    }
+}
+
 fn do_export(cx: &mut Ctx, ui: &AppWindow, id: &str) {
     let (content, name) = if id == SYSTEM_ID {
         (cx.system_content.clone(), "system-hosts".to_string())
@@ -960,7 +1581,7 @@ fn do_export(cx: &mut Ctx, ui: &AppWindow, id: &str) {
 
 fn do_import(cx: &mut Ctx, ui: &AppWindow) {
     let Some(path) = rfd::FileDialog::new()
-        .add_filter("Hosts 文件", &["txt", "hosts"])
+        .add_filter("支持的文件", &["json", "txt", "hosts"])
         .add_filter("所有文件", &["*"])
         .set_title("导入 Hosts 方案")
         .pick_file()
@@ -982,21 +1603,79 @@ fn do_import(cx: &mut Ctx, ui: &AppWindow) {
     })();
     match read_result {
         Ok(text) => {
-            let base = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "导入的方案".to_string());
-            let name = cx.store.unique_name(&base, None);
-            let scheme = Scheme::new(name.clone(), text);
-            let id = scheme.id.clone();
-            cx.store.schemes.push(scheme);
-            cx.store.settings.selected_id = Some(id);
-            cx.needs_apply = compute_needs_apply(cx);
-            let _ = save_store(cx);
-            sync_all(cx, ui);
-            toast(cx, ui, &format!("已导入「{name}」"), "success");
+            match crate::dataio::parse_native(&text) {
+                Ok(Some((schemes, groups, trash))) => {
+                    // remap group ids that collide with existing ids,
+                    // so the folder structure survives the import
+                    let group_count = groups.len();
+                    let mut id_map = std::collections::HashMap::new();
+                    for group in groups {
+                        let new_id = if cx.store.groups.iter().any(|g| g.id == group.id) {
+                            let fresh = cx.store.new_group_id();
+                            id_map.insert(group.id.clone(), fresh.clone());
+                            fresh
+                        } else {
+                            group.id.clone()
+                        };
+                        cx.store.groups.push(Group {
+                            id: new_id,
+                            name: cx.store.unique_group_name(&group.name),
+                            expanded: group.expanded,
+                        });
+                    }
+                    let scheme_count = schemes.len();
+                    let trash_count = trash.len();
+                    for mut scheme in schemes {
+                        if let Some(gid) = &scheme.group_id {
+                            if let Some(mapped) = id_map.get(gid) {
+                                scheme.group_id = Some(mapped.clone());
+                            } else if !cx.store.groups.iter().any(|g| &g.id == gid) {
+                                scheme.group_id = None;
+                            }
+                        }
+                        scheme.name = cx.store.unique_name(&scheme.name, None);
+                        cx.store.schemes.push(scheme);
+                    }
+                    for mut scheme in trash {
+                        scheme.group_id = None;
+                        scheme.name = cx.store.unique_name(&scheme.name, None);
+                        cx.store.trash.push(scheme);
+                    }
+                    cx.needs_apply = compute_needs_apply(cx);
+                    let _ = save_store(cx);
+                    sync_all(cx, ui);
+                    if scheme_count + trash_count == 0 && group_count == 0 {
+                        toast(cx, ui, "文件中没有可导入的内容", "info");
+                    } else {
+                        toast(
+                            cx,
+                            ui,
+                            &format!(
+                                "已导入 {scheme_count} 个方案、{group_count} 个目录、回收站 {trash_count} 个",
+                            ),
+                            "success",
+                        );
+                    }
+                }
+                Ok(None) => {
+                    let base = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "导入的方案".to_string());
+                    let name = cx.store.unique_name(&base, None);
+                    let scheme = Scheme::new(name.clone(), text);
+                    let id = scheme.id.clone();
+                    cx.store.schemes.push(scheme);
+                    cx.store.settings.selected_id = Some(id);
+                    cx.needs_apply = compute_needs_apply(cx);
+                    let _ = save_store(cx);
+                    sync_all(cx, ui);
+                    toast(cx, ui, &format!("已导入「{name}」"), "success");
+                }
+                Err(e) => toast(cx, ui, &format!("导入失败：{e}"), "error"),
+            }
         }
         Err(e) => toast(cx, ui, &format!("导入失败：{e}"), "error"),
     }
@@ -1152,6 +1831,23 @@ fn close_dialog(cx: &mut Ctx, ui: &AppWindow) {
     ui.set_dialog_kind("".into());
 }
 
+/// Close the topmost dialog, returning to the previous one when it
+/// was opened from another dialog (backups -> options, diff -> backups).
+fn close_current_dialog(cx: &mut Ctx, ui: &AppWindow) {
+    match cx.pending.clone() {
+        Pending::Backups => open_options_dialog(cx, ui),
+        Pending::DiffBackup(_) => open_backups_dialog(cx, ui),
+        Pending::RestoreBackup(name, from_diff) => {
+            if from_diff {
+                show_backup_diff(cx, ui, &name);
+            } else {
+                open_backups_dialog(cx, ui);
+            }
+        }
+        _ => close_dialog(cx, ui),
+    }
+}
+
 fn open_rename_dialog(cx: &mut Ctx, ui: &AppWindow, id: &str) {
     let Some(scheme) = cx.store.find_scheme(id) else {
         return;
@@ -1171,21 +1867,6 @@ fn open_rename_dialog(cx: &mut Ctx, ui: &AppWindow, id: &str) {
     cx.pending = Pending::Rename(id.to_string());
 }
 
-fn open_url_dialog(cx: &mut Ctx, ui: &AppWindow) {
-    reset_dialog_fields(
-        ui,
-        "url",
-        "从 URL 导入",
-        "输入远程 Hosts 规则地址，导入后规则会保存为本地方案。",
-        "导入",
-        "取消",
-        false,
-        480.0,
-        316.0,
-    );
-    cx.pending = Pending::ImportUrl;
-}
-
 fn open_options_dialog(cx: &mut Ctx, ui: &AppWindow) {
     reset_dialog_fields(
         ui,
@@ -1196,7 +1877,7 @@ fn open_options_dialog(cx: &mut Ctx, ui: &AppWindow) {
         "取消",
         false,
         450.0,
-        300.0,
+        330.0,
     );
     ui.set_opt_auto_backup(cx.store.settings.auto_backup);
     ui.set_opt_confirm_delete(cx.store.settings.confirm_delete);
@@ -1219,36 +1900,46 @@ fn open_about_dialog(cx: &mut Ctx, ui: &AppWindow) {
     cx.pending = Pending::None;
 }
 
-fn handle_dialog_confirm(cx: &mut Ctx, state: &Arc<Mutex<Ctx>>, ui: &AppWindow) {
+fn validate_scheme_name(
+    store: &Store,
+    name: &str,
+    exclude_id: Option<&str>,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("方案名称不能为空".into());
+    }
+    if name.chars().count() > 64 {
+        return Err("方案名称不能超过 64 个字符".into());
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("方案名称包含无效字符".into());
+    }
+    let lower = name.to_lowercase();
+    if store
+        .schemes
+        .iter()
+        .chain(store.trash.iter())
+        .any(|s| Some(s.id.as_str()) != exclude_id && s.name.to_lowercase() == lower)
+    {
+        return Err("已存在同名方案，请换一个名称".into());
+    }
+    Ok(name.to_string())
+}
+
+fn handle_dialog_confirm(cx: &mut Ctx, _state: &Arc<Mutex<Ctx>>, ui: &AppWindow) {
     match cx.pending.clone() {
         Pending::None => {
-            close_dialog(cx, ui);
+            close_current_dialog(cx, ui);
         }
         Pending::Rename(id) => {
-            let name = ui.get_dialog_input().trim().to_string();
-            if name.is_empty() {
-                ui.set_dialog_message("方案名称不能为空".into());
-                return;
-            }
-            if name.chars().count() > 64 {
-                ui.set_dialog_message("方案名称不能超过 64 个字符".into());
-                return;
-            }
-            if name.chars().any(|c| c.is_control()) {
-                ui.set_dialog_message("方案名称包含无效字符".into());
-                return;
-            }
-            let lower = name.to_lowercase();
-            let conflict = cx
-                .store
-                .schemes
-                .iter()
-                .chain(cx.store.trash.iter())
-                .any(|s| s.id != id && s.name.to_lowercase() == lower);
-            if conflict {
-                ui.set_dialog_message("已存在同名方案，请换一个名称".into());
-                return;
-            }
+            let name = match validate_scheme_name(&cx.store, &ui.get_dialog_input(), Some(&id)) {
+                Ok(name) => name,
+                Err(e) => {
+                    ui.set_dialog_message(e.into());
+                    return;
+                }
+            };
             if let Some(scheme) = cx.store.find_scheme_mut(&id) {
                 scheme.name = name;
                 scheme.updated_at = model::now_secs();
@@ -1260,6 +1951,43 @@ fn handle_dialog_confirm(cx: &mut Ctx, state: &Arc<Mutex<Ctx>>, ui: &AppWindow) 
             let _ = save_store(cx);
             sync_all(cx, ui);
         }
+        Pending::RenameGroup(id) => {
+            let name = ui.get_dialog_input().trim().to_string();
+            if name.is_empty() {
+                ui.set_dialog_message("目录名称不能为空".into());
+                return;
+            }
+            if name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+                ui.set_dialog_message("目录名称包含无效字符".into());
+                return;
+            }
+            let final_name = cx.store.unique_group_name(&name);
+            if let Some(group) = cx.store.groups.iter_mut().find(|g| g.id == id) {
+                group.name = final_name;
+            }
+            close_dialog(cx, ui);
+            let _ = save_store(cx);
+            sync_all(cx, ui);
+        }
+        Pending::New(scheme) => {
+            let name = match validate_scheme_name(&cx.store, &ui.get_dialog_input(), None) {
+                Ok(name) => name,
+                Err(e) => {
+                    ui.set_dialog_message(e.into());
+                    return;
+                }
+            };
+            close_dialog(cx, ui);
+            let mut scheme = scheme;
+            scheme.name = name;
+            scheme.updated_at = model::now_secs();
+            let id = scheme.id.clone();
+            cx.store.schemes.push(scheme);
+            cx.store.settings.selected_id = Some(id);
+            cx.needs_apply = compute_needs_apply(cx);
+            let _ = save_store(cx);
+            sync_all(cx, ui);
+        }
         Pending::DeleteForever(id) => {
             close_dialog(cx, ui);
             execute_delete_forever(cx, ui, &id);
@@ -1268,21 +1996,30 @@ fn handle_dialog_confirm(cx: &mut Ctx, state: &Arc<Mutex<Ctx>>, ui: &AppWindow) 
             close_dialog(cx, ui);
             execute_empty_trash(cx, ui);
         }
-        Pending::ImportUrl => {
-            let raw_url = ui.get_dialog_input().to_string();
-            let raw_name = ui.get_dialog_input2().to_string();
-            let url = match net::validate_url(&raw_url) {
-                Ok(url) => url,
-                Err(e) => {
-                    ui.set_dialog_message(e.into());
-                    return;
-                }
-            };
-            let derived = net::derive_name(&raw_name, &url);
-            let final_name = cx.store.unique_name(&derived, None);
+        Pending::NewGroup(name) => {
+            let name = name.trim();
+            if name.is_empty() {
+                ui.set_dialog_message("目录名称不能为空".into());
+                return;
+            }
+            if name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+                ui.set_dialog_message("目录名称包含无效字符".into());
+                return;
+            }
+            let final_name = cx.store.unique_group_name(name);
             close_dialog(cx, ui);
-            toast(cx, ui, "正在获取远程规则…", "info");
-            spawn_import_url(state.clone(), ui, url, final_name);
+            let group = Group {
+                id: cx.store.new_group_id(),
+                name: final_name,
+                expanded: true,
+            };
+            cx.store.groups.push(group);
+            let _ = save_store(cx);
+            sync_all(cx, ui);
+            toast(cx, ui, "已创建目录", "success");
+        }
+        Pending::DiffBackup(name) => {
+            request_restore_backup(cx, ui, &name, true);
         }
         Pending::Options => {
             let max_text = ui.get_opt_max_backups_text().to_string();
@@ -1300,98 +2037,18 @@ fn handle_dialog_confirm(cx: &mut Ctx, state: &Arc<Mutex<Ctx>>, ui: &AppWindow) 
             let _ = save_store(cx);
             toast(cx, ui, "选项已保存", "success");
         }
+        Pending::Backups => {
+            close_current_dialog(cx, ui);
+        }
+        Pending::RestoreBackup(name, _from_diff) => {
+            close_dialog(cx, ui);
+            execute_restore_backup(cx, ui, &name);
+            open_backups_dialog(cx, ui);
+        }
     }
 }
 
 // ---------------- background work ----------------
-
-fn spawn_import_url(state: Arc<Mutex<Ctx>>, ui: &AppWindow, url: String, name: String) {
-    let weak_ui = ui.as_weak();
-    std::thread::spawn(move || {
-        let result = net::fetch_text(&url);
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak_ui.upgrade() {
-                let mut guard = state.lock().unwrap();
-                let cx = &mut *guard;
-                match result {
-                    Ok(text) => {
-                        let mut scheme = Scheme::new(name.clone(), text);
-                        scheme.source_url = Some(url);
-                        let id = scheme.id.clone();
-                        cx.store.schemes.push(scheme);
-                        cx.store.settings.selected_id = Some(id);
-                        cx.needs_apply = compute_needs_apply(cx);
-                        let _ = save_store(cx);
-                        sync_all(cx, &ui);
-                        toast(cx, &ui, &format!("已导入「{name}」"), "success");
-                    }
-                    Err(e) => toast(cx, &ui, &format!("导入失败：{e}"), "error"),
-                }
-            }
-        });
-    });
-}
-
-fn spawn_remote_refresh(
-    state: Arc<Mutex<Ctx>>,
-    ui: &AppWindow,
-    id: String,
-    url: String,
-    name: String,
-) {
-    let weak_ui = ui.as_weak();
-    std::thread::spawn(move || {
-        let result = net::fetch_text(&url);
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak_ui.upgrade() {
-                let mut guard = state.lock().unwrap();
-                let cx = &mut *guard;
-                match result {
-                    Ok(text) => {
-                        let mut found = false;
-                        let mut is_enabled = false;
-                        if let Some(scheme) = cx.store.find_scheme_mut(&id) {
-                            scheme.content = text;
-                            scheme.updated_at = model::now_secs();
-                            is_enabled = scheme.enabled;
-                            found = true;
-                        }
-                        if !found {
-                            return;
-                        }
-                        let mut apply_err = None;
-                        if is_enabled {
-                            if let Err(e) = apply_enabled(cx) {
-                                cx.needs_apply = compute_needs_apply(cx);
-                                apply_err = Some(e);
-                            }
-                        } else {
-                            cx.needs_apply = compute_needs_apply(cx);
-                        }
-                        let _ = save_store(cx);
-                        let selected = cx.selected_id();
-                        sync_header(cx, &ui);
-                        if selected == id || selected == SYSTEM_ID {
-                            sync_editor(cx, &ui);
-                        } else {
-                            sync_status(cx, &ui);
-                        }
-                        match apply_err {
-                            Some(e) => toast(
-                                cx,
-                                &ui,
-                                &format!("已更新「{name}」，但应用到系统 Hosts 失败：{e}"),
-                                "error",
-                            ),
-                            None => toast(cx, &ui, &format!("已更新「{name}」"), "success"),
-                        }
-                    }
-                    Err(e) => toast(cx, &ui, &format!("更新「{name}」失败：{e}"), "error"),
-                }
-            }
-        });
-    });
-}
 
 #[cfg(test)]
 mod tests {
@@ -1441,5 +2098,35 @@ mod tests {
         assert!(written.contains("127.0.0.1 first.test"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+
+    #[test]
+    fn diff_aligns_sides() {
+        let current = "a\nb\nc\nd";
+        let backup = "a\nx\nc\nd\ne";
+        let rows = compute_host_diff(current, backup);
+        // a same, b/x changed, c same, d same, e right-only
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].kind, "same");
+        assert_eq!(rows[0].left, "a");
+        assert_eq!(rows[1].kind, "changed");
+        assert_eq!(rows[1].left, "b");
+        assert_eq!(rows[1].right, "x");
+        assert_eq!(rows[2].kind, "same");
+        assert_eq!(rows[3].kind, "same");
+        assert_eq!(rows[4].kind, "right");
+        assert_eq!(rows[4].right, "e");
+    }
+
+    #[test]
+    fn diff_identical_content() {
+        let rows = compute_host_diff("a\nb", "a\nb");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.kind == "same"));
     }
 }

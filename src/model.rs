@@ -20,6 +20,8 @@ pub struct Scheme {
     pub source_url: Option<String>,
     #[serde(default)]
     pub updated_at: u64,
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 
 impl Scheme {
@@ -31,12 +33,21 @@ impl Scheme {
             enabled: false,
             source_url: None,
             updated_at: now_secs(),
+            group_id: None,
         }
     }
 }
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub expanded: bool,
 }
 
 fn default_max_backups() -> usize {
@@ -75,6 +86,8 @@ pub struct Store {
     pub version: u32,
     #[serde(default)]
     pub schemes: Vec<Scheme>,
+    #[serde(default)]
+    pub groups: Vec<Group>,
     #[serde(default)]
     pub trash: Vec<Scheme>,
     #[serde(default)]
@@ -133,7 +146,24 @@ impl Store {
         for scheme in &mut self.trash {
             scheme.enabled = false;
             scheme.content = scheme.content.replace("\r\n", "\n").replace('\r', "\n");
+            scheme.group_id = None;
         }
+        let group_ids: std::collections::HashSet<&str> = self
+            .groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .collect();
+        for scheme in &mut self.schemes {
+            if let Some(gid) = &scheme.group_id {
+                if !group_ids.contains(gid.as_str()) {
+                    scheme.group_id = None;
+                }
+            }
+        }
+        for group in &mut self.groups {
+            group.name = group.name.trim().to_string();
+        }
+        self.groups.retain(|g| !g.name.is_empty());
         if let Some(id) = &self.settings.selected_id {
             let valid = id == SYSTEM_ID
                 || self.schemes.iter().any(|s| &s.id == id)
@@ -178,6 +208,38 @@ impl Store {
 
     pub fn next_new_name(&self) -> String {
         self.unique_name("新方案", None)
+    }
+
+    pub fn find_group(&self, id: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn unique_group_name(&self, base: &str) -> String {
+        let base = base.trim();
+        let base = if base.is_empty() { "新目录" } else { base };
+        let exists = |candidate: &str| {
+            let needle = candidate.to_lowercase();
+            self.groups.iter().any(|g| g.name.to_lowercase() == needle)
+        };
+        if !exists(base) {
+            return base.to_string();
+        }
+        for n in 2..10_000 {
+            let candidate = format!("{base} {n}");
+            if !exists(&candidate) {
+                return candidate;
+            }
+        }
+        format!("{base} {}", now_secs())
+    }
+
+    pub fn new_group_id(&self) -> String {
+        loop {
+            let id = format!("g{}", new_id());
+            if self.groups.iter().all(|g| g.id != id) {
+                return id;
+            }
+        }
     }
 
     pub fn find_scheme(&self, id: &str) -> Option<&Scheme> {
